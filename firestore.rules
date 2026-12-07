@@ -1,0 +1,349 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // New challenges start without likes or comments.
+    function validChallenge() {
+      let data = request.resource.data;
+
+      return data.keys().hasAll([
+          'title', 'description', 'question', 'targetLocation',
+          'radiusMeters', 'authorId', 'authorName', 'createdAt',
+          'likes', 'comments'
+        ])
+        && data.keys().hasOnly([
+          'title', 'description', 'question', 'targetLocation',
+          'radiusMeters', 'authorId', 'authorName', 'createdAt',
+          'likes', 'comments'
+        ])
+        && data.title is string
+        && data.title.size() > 0
+        && data.description is string
+        && data.description.size() > 0
+        && data.question is string
+        && data.question.size() > 0
+        && data.authorName is string
+        && data.authorName.size() > 0
+        && data.targetLocation is map
+        && data.targetLocation.keys().hasOnly([
+          'latitude', 'longitude'
+        ])
+        && data.targetLocation.latitude is number
+        && data.targetLocation.latitude >= -90
+        && data.targetLocation.latitude <= 90
+        && data.targetLocation.longitude is number
+        && data.targetLocation.longitude >= -180
+        && data.targetLocation.longitude <= 180
+        && data.radiusMeters is number
+        && data.radiusMeters > 0
+        && data.likes is list
+        && data.likes.size() == 0
+        && data.comments is list
+        && data.comments.size() == 0
+        && data.createdAt == request.time;
+    }
+
+    match /challenges/{challengeId} {
+
+      function isAuthor() {
+        return request.auth != null
+          && resource.data.authorId == request.auth.uid;
+      }
+
+      // Only the author can edit content; all other fields are preserved.
+      function validChallengeEdit() {
+        let data = request.resource.data;
+
+        return isAuthor()
+          && data.diff(resource.data).affectedKeys().hasOnly([
+            'title', 'description', 'question',
+            'targetLocation', 'radiusMeters'
+          ])
+          && data.title is string
+          && data.title.size() > 0
+          && data.description is string
+          && data.description.size() > 0
+          && data.question is string
+          && data.question.size() > 0
+          && data.targetLocation is map
+          && data.targetLocation.keys().hasAll([
+            'latitude', 'longitude'
+          ])
+          && data.targetLocation.keys().hasOnly([
+            'latitude', 'longitude'
+          ])
+          && data.targetLocation.latitude is number
+          && data.targetLocation.latitude >= -90
+          && data.targetLocation.latitude <= 90
+          && data.targetLocation.longitude is number
+          && data.targetLocation.longitude >= -180
+          && data.targetLocation.longitude <= 180
+          && data.radiusMeters is number
+          && data.radiusMeters > 0;
+      }
+
+      function isOwnLike(like) {
+        return like is map
+          && like.keys().hasAll(['uid', 'name'])
+          && like.keys().hasOnly(['uid', 'name'])
+          && like.uid == request.auth.uid
+          && like.name is string
+          && like.name.size() > 0
+          && like.name.size() <= 40;
+      }
+
+      // Likes cannot change other challenge fields.
+      function validLikeUpdate() {
+        let before = resource.data.get('likes', []);
+        let after = request.resource.data.get('likes', []);
+        let added = after.removeAll(before);
+        let removed = before.removeAll(after);
+
+        return before is list
+          && after is list
+          && request.resource.data.diff(resource.data)
+            .affectedKeys().hasOnly(['likes'])
+          && (
+            (
+              added.size() == 1
+              && removed.size() == 0
+              && after.size() == before.size() + 1
+              && isOwnLike(added[0])
+              && after == before.concat(added)
+            )
+            ||
+            (
+              added.size() == 0
+              && removed.size() == 1
+              && after.size() == before.size() - 1
+              && isOwnLike(removed[0])
+              && after == before.removeAll(removed)
+            )
+          );
+      }
+
+      // Checks ownership before the current write.
+      function isOwnComment(commentId) {
+        let comment = get(
+          /databases/$(database)/documents/comments/$(commentId)
+        ).data;
+
+        return comment.authorId == request.auth.uid
+          && comment.challengeId == challengeId;
+      }
+
+      function validCommentLink() {
+        let before = resource.data.get('comments', []);
+        let after = request.resource.data.get('comments', []);
+        let added = after.removeAll(before);
+
+        return before is list
+          && after is list
+          && request.resource.data.diff(resource.data)
+            .affectedKeys().hasOnly(['comments'])
+          && added.size() == 1
+          && added[0] is string
+          && after.size() == before.size() + 1
+          && after == before.concat(added)
+          && isOwnComment(added[0]);
+      }
+
+      // Removing a link requires deleting the owned comment in the same batch.
+      function validCommentRemoval() {
+        let before = resource.data.get('comments', []);
+        let after = request.resource.data.get('comments', []);
+        let removed = before.removeAll(after);
+
+        return before is list
+          && after is list
+          && request.resource.data.diff(resource.data)
+            .affectedKeys().hasOnly(['comments'])
+          && removed.size() == 1
+          && removed[0] is string
+          && after.size() == before.size() - 1
+          && after == before.removeAll(removed)
+          && isOwnComment(removed[0])
+          && !existsAfter(
+            /databases/$(database)/documents/comments/$(removed[0])
+          );
+      }
+
+      allow read: if request.auth != null;
+
+      allow create: if request.auth != null
+        && request.resource.data.authorId == request.auth.uid
+        && validChallenge();
+
+      allow update: if request.auth != null
+        && (
+          validChallengeEdit()
+          || validLikeUpdate()
+          || validCommentLink()
+          || validCommentRemoval()
+        );
+
+      // Deleting the shared challenge is restricted to its author.
+      allow delete: if isAuthor();
+    }
+
+    // Comments are separate documents, following Session 6.
+    match /comments/{commentId} {
+      allow read: if request.auth != null;
+
+      allow create: if request.auth != null
+        && request.resource.data.keys().hasAll([
+          'authorId', 'authorName', 'comment',
+          'challengeId', 'createdAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'authorId', 'authorName', 'comment',
+          'challengeId', 'createdAt'
+        ])
+        && request.resource.data.authorId == request.auth.uid
+        && request.resource.data.authorName is string
+        && request.resource.data.authorName.size() > 0
+        && request.resource.data.authorName.size() <= 40
+        && request.resource.data.comment is string
+        && request.resource.data.comment.size() > 0
+        && request.resource.data.comment.size() <= 1000
+        && request.resource.data.challengeId is string
+        && exists(
+          /databases/$(database)/documents/challenges/$(request.resource.data.challengeId)
+        )
+        && request.resource.data.createdAt == request.time;
+
+      allow update: if false;
+
+      // Only the author can delete, and the challenge must no longer link it.
+      allow delete: if request.auth != null
+        && resource.data.authorId == request.auth.uid
+        && !(commentId in getAfter(
+          /databases/$(database)/documents/challenges/$(resource.data.challengeId)
+        ).data.get('comments', []));
+    }
+
+    match /users/{userId}/progress/{challengeId} {
+
+      function isOwner() {
+        return request.auth != null
+          && request.auth.uid == userId;
+      }
+
+      function validDraftUpdate() {
+        let data = request.resource.data;
+
+        return data.diff(resource.data).affectedKeys().hasOnly([
+            'answer', 'imagePath', 'updatedAt'
+          ])
+          && data.get('answer', '') is string
+          && data.get('answer', '').size() <= 5000
+          && (
+            !('imagePath' in data)
+            || data.imagePath
+              == 'users/' + userId + '/challenges/' + challengeId + '/evidence'
+          )
+          && data.updatedAt == request.time;
+      }
+
+      function validCompletion() {
+        let data = request.resource.data;
+        let challenge = get(
+          /databases/$(database)/documents/challenges/$(challengeId)
+        ).data;
+
+        return data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'verifiedLocation', 'locationSource',
+            'distanceMeters', 'completedAt', 'updatedAt'
+          ])
+          && data.status == 'completed'
+          && data.answer is string
+          && data.answer.size() > 0
+          && data.answer.size() <= 5000
+          && data.imagePath
+            == 'users/' + userId + '/challenges/' + challengeId + '/evidence'
+
+          && data.verifiedLocation is map
+          && data.verifiedLocation.keys().hasAll([
+            'latitude', 'longitude'
+          ])
+          && data.verifiedLocation.keys().hasOnly([
+            'latitude', 'longitude'
+          ])
+          && data.verifiedLocation.latitude is number
+          && data.verifiedLocation.latitude >= -90
+          && data.verifiedLocation.latitude <= 90
+          && data.verifiedLocation.longitude is number
+          && data.verifiedLocation.longitude >= -180
+          && data.verifiedLocation.longitude <= 180
+          && data.locationSource in ['gps', 'mock']
+
+          && data.distanceMeters is number
+          && data.distanceMeters >= 0
+          && challenge.radiusMeters is number
+          && challenge.radiusMeters > 0
+          && data.distanceMeters <= challenge.radiusMeters
+
+          // Verify the submitted coordinates independently.
+          && latlng.value(
+            data.verifiedLocation.latitude,
+            data.verifiedLocation.longitude
+          ).distance(latlng.value(
+            challenge.targetLocation.latitude,
+            challenge.targetLocation.longitude
+          )) <= challenge.radiusMeters
+
+          && data.completedAt == request.time
+          && data.updatedAt == request.time;
+      }
+
+      // Reopening preserves evidence and removes all completion fields.
+      function validReopen() {
+        let data = request.resource.data;
+
+        return resource.data.status == 'completed'
+          && data.status == 'in_progress'
+          && exists(
+            /databases/$(database)/documents/challenges/$(challengeId)
+          )
+          && data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'completedAt', 'verifiedLocation',
+            'locationSource', 'distanceMeters', 'updatedAt'
+          ])
+          && !data.keys().hasAny([
+            'completedAt', 'verifiedLocation',
+            'locationSource', 'distanceMeters'
+          ])
+          && data.updatedAt == request.time;
+      }
+
+      allow read: if isOwner();
+
+      allow create: if isOwner()
+        && exists(
+          /databases/$(database)/documents/challenges/$(challengeId)
+        )
+        && request.resource.data.keys().hasAll([
+          'challengeId', 'status', 'startedAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'challengeId', 'status', 'startedAt'
+        ])
+        && request.resource.data.challengeId == challengeId
+        && request.resource.data.status == 'in_progress'
+        && request.resource.data.startedAt == request.time;
+
+      allow update: if isOwner()
+        && (
+          (
+            resource.data.status == 'in_progress'
+            && (validDraftUpdate() || validCompletion())
+          )
+          || validReopen()
+        );
+
+      // Removing personal progress resets the status to "not started".
+      allow delete: if isOwner();
+    }
+  }
+}

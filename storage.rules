@@ -1,0 +1,46 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    match /users/{userId}/challenges/{challengeId}/{fileName} {
+
+      function isOwner() {
+        return request.auth != null
+          && request.auth.uid == userId;
+      }
+
+      function progressExists() {
+        return firestore.exists(
+          /databases/(default)/documents/users/$(userId)/progress/$(challengeId)
+        );
+      }
+
+      function isInProgress() {
+        return progressExists()
+          && firestore.get(
+            /databases/(default)/documents/users/$(userId)/progress/$(challengeId)
+          ).data.status == 'in_progress';
+      }
+
+      // Owners can read their evidence, including completed submissions.
+      allow read: if isOwner();
+
+      // Uploading requires an active challenge attempt.
+      allow create, update: if isOwner()
+        && fileName == 'evidence'
+        && isInProgress()
+        && request.resource.size > 0
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+
+      // After a reset, the owner can remove the remaining image.
+      allow delete: if isOwner()
+        && fileName == 'evidence'
+        && (
+          !progressExists()
+          || isInProgress()
+        );
+    }
+  }
+}
